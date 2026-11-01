@@ -244,7 +244,7 @@ class DownloadRepository(
 
                 val isAudio = quality.equals("MP3", ignoreCase = true) || directFilename?.endsWith(".mp3") == true
                 // Save directly to public MediaStore (Filme/ClipDrop or Musik/ClipDrop) so it's instantly in Gallery & File Manager
-                val publicLocation = exportToPublicGallery(targetFile, finalTitle, isAudio)
+                val publicMediaUri = exportToPublicGallery(targetFile, finalTitle, isAudio)
 
                 // Finalize Download with real video file
                 val updatedItem = initialItem.copy(
@@ -253,6 +253,7 @@ class DownloadRepository(
                     status = DownloadStatus.COMPLETED.name,
                     progress = 1.0f,
                     localFilePath = targetFile.absolutePath,
+                    publicMediaUri = publicMediaUri,
                     fileSizeBytes = finalSizeBytes,
                     downloadSpeed = "Fertig"
                 )
@@ -313,16 +314,28 @@ class DownloadRepository(
     }
 
     suspend fun deleteDownload(item: DownloadItem) = withContext(Dispatchers.IO) {
+        val isAudio = item.quality.equals("MP3", ignoreCase = true) || item.localFilePath?.endsWith(".mp3") == true
+        var expectedSize = item.fileSizeBytes
+
         if (!item.localFilePath.isNullOrBlank()) {
             val file = File(item.localFilePath)
             if (file.exists()) {
+                if (expectedSize <= 0L) expectedSize = file.length()
                 file.delete()
             }
         }
+
+        // Delete exported public Gallery / MediaStore file(s)
+        deleteFromPublicGallery(item, isAudio, expectedSize)
+
         dao.deleteDownload(item)
     }
 
     suspend fun clearHistory() = withContext(Dispatchers.IO) {
+        val items = dao.getAllDownloadsList()
+        for (item in items) {
+            deleteDownload(item)
+        }
         dao.clearAll()
     }
 
@@ -380,15 +393,30 @@ class DownloadRepository(
         }
     }
 
-    fun exportToPublicGallery(file: File, title: String, isAudio: Boolean): String {
+    private fun cleanFilePrefix(title: String): String {
+        return title.replace(Regex("[^a-zA-Z0-9.-]"), "_").take(35)
+    }
+
+    fun exportToPublicGallery(file: File, title: String, isAudio: Boolean): String? {
         val extension = if (isAudio) "mp3" else "mp4"
         val mimeType = if (isAudio) "audio/mpeg" else "video/mp4"
-        val cleanTitle = title.replace(Regex("[^a-zA-Z0-9.-]"), "_").take(35)
-        val fileName = "${cleanTitle}_${System.currentTimeMillis()}.$extension"
+        val cleanTitle = cleanFilePrefix(title)
+        val fileName = "${cleanTitle}_${file.nameWithoutExtension.substringAfterLast("_", System.currentTimeMillis().toString())}.$extension"
 
         // Android 10+ (API 29+) MediaStore API
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
+                val collectionUri = if (isAudio) {
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
+
+                // Check if an identical file (prefix + size) is already registered in MediaStore to prevent duplicates
+                findExistingMediaStoreUris(collectionUri, cleanTitle, file.length(), isAudio).firstOrNull()?.let { existingUri ->
+                    return existingUri.toString()
+                }
+
                 val contentValues = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                     put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
@@ -397,12 +425,6 @@ class DownloadRepository(
                         if (isAudio) "${Environment.DIRECTORY_MUSIC}/ClipDrop" else "${Environment.DIRECTORY_MOVIES}/ClipDrop"
                     )
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-
-                val collectionUri = if (isAudio) {
-                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 }
 
                 val itemUri = context.contentResolver.insert(collectionUri, contentValues)
@@ -417,7 +439,7 @@ class DownloadRepository(
                     context.contentResolver.update(itemUri, contentValues, null, null)
 
                     Log.d("DownloadRepo", "Exported to MediaStore: $itemUri")
-                    return "${if (isAudio) "Musik" else "Filme"}/ClipDrop/$fileName"
+                    return itemUri.toString()
                 }
             } catch (e: Exception) {
                 Log.e("DownloadRepo", "Failed to export via MediaStore: ${e.message}")
@@ -434,34 +456,229 @@ class DownloadRepository(
             )
             if (!publicDir.exists()) publicDir.mkdirs()
             val destFile = File(publicDir, fileName)
-            file.copyTo(destFile, overwrite = true)
-            MediaScannerConnection.scanFile(
-                context,
-                arrayOf(destFile.absolutePath),
-                arrayOf(mimeType),
-                null
-            )
+            if (!destFile.exists()) {
+                file.copyTo(destFile, overwrite = false)
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(destFile.absolutePath),
+                    arrayOf(mimeType),
+                    null
+                )
+            }
             return destFile.absolutePath
         } catch (e: Exception) {
             Log.e("DownloadRepo", "Failed to copy to public dir: ${e.message}")
-            return file.absolutePath
+            return null
+        }
+    }
+
+    private fun findExistingMediaStoreUris(
+        collectionUri: Uri,
+        cleanTitlePrefix: String,
+        expectedSize: Long,
+        isAudio: Boolean
+    ): List<Uri> {
+        val foundUris = mutableListOf<Uri>()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return foundUris
+
+        try {
+            val projection = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.RELATIVE_PATH
+            )
+            val targetFolder = if (isAudio) "${Environment.DIRECTORY_MUSIC}/ClipDrop" else "${Environment.DIRECTORY_MOVIES}/ClipDrop"
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf("%$targetFolder%")
+
+            context.contentResolver.query(
+                collectionUri,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.MediaColumns.DATE_ADDED} ASC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: ""
+                    val size = cursor.getLong(sizeCol)
+
+                    val prefixMatch = cleanTitlePrefix.isNotBlank() && name.startsWith(cleanTitlePrefix)
+                    val sizeMatch = expectedSize <= 0L || size == expectedSize
+
+                    if (prefixMatch && sizeMatch) {
+                        foundUris.add(android.content.ContentUris.withAppendedId(collectionUri, id))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("DownloadRepo", "Query MediaStore error: ${e.message}")
+        }
+        return foundUris
+    }
+
+    private fun deleteFromPublicGallery(item: DownloadItem, isAudio: Boolean, expectedSize: Long) {
+        val cleanTitle = cleanFilePrefix(item.title)
+
+        // 1. Delete exact stored URI or path if available
+        if (!item.publicMediaUri.isNullOrBlank()) {
+            try {
+                if (item.publicMediaUri.startsWith("content://")) {
+                    context.contentResolver.delete(Uri.parse(item.publicMediaUri), null, null)
+                } else {
+                    val pubFile = File(item.publicMediaUri)
+                    if (pubFile.exists()) {
+                        pubFile.delete()
+                        MediaScannerConnection.scanFile(context, arrayOf(pubFile.absolutePath), null, null)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("DownloadRepo", "Error deleting publicMediaUri: ${e.message}")
+            }
+        }
+
+        // 2. Also remove any matching entries in MediaStore (e.g. previous duplicates from ClipDrop folder)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collectionUri = if (isAudio) {
+                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+            val matchingUris = findExistingMediaStoreUris(collectionUri, cleanTitle, expectedSize, isAudio)
+            for (uri in matchingUris) {
+                try {
+                    context.contentResolver.delete(uri, null, null)
+                } catch (_: Exception) {}
+            }
+        } else {
+            try {
+                val publicDir = File(
+                    Environment.getExternalStoragePublicDirectory(
+                        if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                    ),
+                    "ClipDrop"
+                )
+                if (publicDir.exists()) {
+                    publicDir.listFiles()?.forEach { f ->
+                        if (f.name.startsWith(cleanTitle) && (expectedSize <= 0L || f.length() == expectedSize)) {
+                            f.delete()
+                            MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null)
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
         }
     }
 
     private suspend fun migrateExistingDownloadsToMediaStore() = withContext(Dispatchers.IO) {
         try {
             val list = dao.getAllDownloadsList()
+            val activeKeys = mutableSetOf<String>()
+
             for (item in list) {
-                if (!item.localFilePath.isNullOrBlank()) {
-                    val file = File(item.localFilePath)
-                    if (file.exists() && item.status == DownloadStatus.COMPLETED.name) {
-                        val isAudio = item.quality.equals("MP3", ignoreCase = true) || file.name.endsWith(".mp3")
-                        exportToPublicGallery(file, item.title, isAudio)
+                val isAudio = item.quality.equals("MP3", ignoreCase = true) || item.localFilePath?.endsWith(".mp3") == true
+                val file = item.localFilePath?.let { File(it) }
+
+                if (file != null && file.exists() && item.status == DownloadStatus.COMPLETED.name) {
+                    val cleanTitle = cleanFilePrefix(item.title)
+                    val fileSize = if (item.fileSizeBytes > 0) item.fileSizeBytes else file.length()
+                    activeKeys.add("${cleanTitle}_${fileSize}")
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val collectionUri = if (isAudio) {
+                            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                        } else {
+                            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                        }
+                        val existingUris = findExistingMediaStoreUris(collectionUri, cleanTitle, fileSize, isAudio)
+
+                        if (existingUris.isNotEmpty()) {
+                            // Keep the first entry and clean up any previously created duplicates!
+                            val primaryUri = existingUris.first()
+                            for (dupUri in existingUris.drop(1)) {
+                                try {
+                                    context.contentResolver.delete(dupUri, null, null)
+                                } catch (_: Exception) {}
+                            }
+                            if (item.publicMediaUri != primaryUri.toString()) {
+                                dao.updateDownload(item.copy(publicMediaUri = primaryUri.toString()))
+                            }
+                        } else if (item.publicMediaUri.isNullOrBlank()) {
+                            // Never exported yet -> export once and save URI
+                            val exportedUri = exportToPublicGallery(file, item.title, isAudio)
+                            if (!exportedUri.isNullOrBlank()) {
+                                dao.updateDownload(item.copy(publicMediaUri = exportedUri))
+                            }
+                        }
+                    } else if (item.publicMediaUri.isNullOrBlank()) {
+                        val exportedPath = exportToPublicGallery(file, item.title, isAudio)
+                        if (!exportedPath.isNullOrBlank()) {
+                            dao.updateDownload(item.copy(publicMediaUri = exportedPath))
+                        }
                     }
                 }
             }
+
+            // Also clean up any orphaned duplicate files inside MediaStore ClipDrop folders whose app items were already deleted earlier
+            cleanupOrphanedAndDuplicateClipDropMedia(activeKeys)
         } catch (e: Exception) {
             Log.e("DownloadRepo", "Migration error: ${e.message}")
+        }
+    }
+
+    private fun cleanupOrphanedAndDuplicateClipDropMedia(activeKeys: Set<String>) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val collections = listOf(
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "${Environment.DIRECTORY_MOVIES}/ClipDrop",
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "${Environment.DIRECTORY_MUSIC}/ClipDrop"
+        )
+
+        for ((collectionUri, folder) in collections) {
+            try {
+                val projection = arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE
+                )
+                val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                val selectionArgs = arrayOf("%$folder%")
+                val seenSignature = mutableSetOf<String>()
+
+                context.contentResolver.query(
+                    collectionUri,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    "${MediaStore.MediaColumns.DATE_ADDED} ASC"
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val name = cursor.getString(nameCol) ?: ""
+                        val size = cursor.getLong(sizeCol)
+                        val prefix = name.substringBeforeLast("_")
+                        val signature = "${prefix}_${size}"
+                        val uri = android.content.ContentUris.withAppendedId(collectionUri, id)
+
+                        // Delete if it's a duplicate of an already seen file OR if it was already deleted from the app's Mediathek
+                        if (!activeKeys.contains(signature) || !seenSignature.add(signature)) {
+                            try {
+                                context.contentResolver.delete(uri, null, null)
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("DownloadRepo", "Cleanup error: ${e.message}")
+            }
         }
     }
 

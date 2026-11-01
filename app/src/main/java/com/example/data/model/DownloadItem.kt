@@ -13,6 +13,7 @@ data class DownloadItem(
     val platform: String, // from PlatformType.name
     val thumbnailUrl: String = "",
     val localFilePath: String? = null,
+    val publicMediaUri: String? = null,
     val fileSizeBytes: Long = 0,
     val durationSec: Int = 0,
     val quality: String = "1080p",
