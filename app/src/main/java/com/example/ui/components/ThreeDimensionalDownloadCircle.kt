@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
@@ -134,6 +135,7 @@ fun ThreeDimensionalDownloadCircle(
 
     // Dynamic accent color based on detected platform or download state
     val coreSphereColor = when {
+        activeState.status == DownloadStatus.FAILED -> Color(0xFFFF5252)
         hasClipboardLink && !activeState.isRunning -> detectedPlatform.primaryColor
         activeState.status == DownloadStatus.COMPLETED -> NeonGreen
         activeState.isRunning -> NeonCyan
@@ -445,6 +447,28 @@ fun ThreeDimensionalDownloadCircle(
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
                             letterSpacing = 1.sp
+                        )
+                    }
+
+                    activeState.status == DownloadStatus.FAILED -> {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = "Fehlgeschlagen",
+                            tint = Color.White,
+                            modifier = Modifier.size(52.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "FEHLER",
+                            color = Color.White,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 17.sp,
+                            letterSpacing = 1.5.sp
+                        )
+                        Text(
+                            text = "Nicht gespeichert",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.sp
                         )
                     }
 

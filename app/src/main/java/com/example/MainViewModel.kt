@@ -62,14 +62,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         checkClipboard()
 
-        // Observe download state: when a download completes, clear input so next copied link is fresh
+        // Observe download state: clear input on completion, show error on failure
         viewModelScope.launch {
+            var lastFailedTimestamp = 0L
             activeDownload.collect { state ->
                 if (state.status == DownloadStatus.COMPLETED && state.url.isNotBlank()) {
                     lastProcessedUrl = state.url
-                    // Clear the input so next clipboard copy immediately populates
                     if (_urlInput.value == state.url) {
                         _urlInput.value = ""
+                    }
+                } else if (state.status == DownloadStatus.FAILED && state.statusText.isNotBlank()) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastFailedTimestamp > 1000L) {
+                        lastFailedTimestamp = now
+                        _snackbarMessage.value = state.statusText
                     }
                 }
             }

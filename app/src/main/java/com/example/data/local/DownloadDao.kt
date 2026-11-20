@@ -11,11 +11,14 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface DownloadDao {
-    @Query("SELECT * FROM downloads ORDER BY timestamp DESC")
+    @Query("SELECT * FROM downloads WHERE status = 'COMPLETED' AND fileSizeBytes > 16384 ORDER BY timestamp DESC")
     fun getAllDownloads(): Flow<List<DownloadItem>>
 
-    @Query("SELECT * FROM downloads ORDER BY timestamp DESC")
+    @Query("SELECT * FROM downloads WHERE status = 'COMPLETED' AND fileSizeBytes > 16384 ORDER BY timestamp DESC")
     suspend fun getAllDownloadsList(): List<DownloadItem>
+
+    @Query("DELETE FROM downloads WHERE status != 'COMPLETED' OR fileSizeBytes <= 16384")
+    suspend fun cleanupIncompleteDownloads()
 
     @Query("SELECT * FROM downloads WHERE status = :status ORDER BY timestamp DESC")
     fun getDownloadsByStatus(status: String): Flow<List<DownloadItem>>

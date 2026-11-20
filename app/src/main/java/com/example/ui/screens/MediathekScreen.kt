@@ -264,9 +264,10 @@ fun DownloadCard(
         PlatformType.OTHER
     }
 
-    val sizeMb = run {
-        val bytes = if (item.fileSizeBytes > 1024) item.fileSizeBytes else 5_889_000L
-        DecimalFormat("#0.0").format(bytes / (1024.0 * 1024.0))
+    val sizeText = if (item.fileSizeBytes >= 1024 * 1024) {
+        "${DecimalFormat("#0.0").format(item.fileSizeBytes / (1024.0 * 1024.0))} MB"
+    } else {
+        "${(item.fileSizeBytes / 1024).coerceAtLeast(1)} KB"
     }
     val dateStr = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMANY).format(Date(item.timestamp))
 
@@ -359,7 +360,7 @@ fun DownloadCard(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
-                    text = "📁 Filme/ClipDrop • $sizeMb MB",
+                    text = "📁 Filme/ClipDrop • $sizeText",
                     color = NeonCyan.copy(alpha = 0.9f),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
