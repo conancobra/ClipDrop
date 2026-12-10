@@ -3,6 +3,7 @@ package com.example.data.model
 import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.FacebookBlue
 import com.example.ui.theme.InstagramPurple
+import com.example.ui.theme.SunoAmber
 import com.example.ui.theme.TikTokPink
 import com.example.ui.theme.YouTubeRed
 
@@ -16,6 +17,7 @@ enum class PlatformType(
     INSTAGRAM("Instagram", InstagramPurple, "camera_alt", "instagram.com"),
     TIKTOK("TikTok", TikTokPink, "music_note", "tiktok.com"),
     FACEBOOK("Facebook", FacebookBlue, "thumb_up", "facebook.com"),
+    SUNO("Suno AI", SunoAmber, "graphic_eq", "suno.com"),
     TWITTER("X / Twitter", Color(0xFF1DA1F2), "share", "x.com"),
     REDDIT("Reddit", Color(0xFFFF4500), "forum", "reddit.com"),
     PINTEREST("Pinterest", Color(0xFFE60023), "push_pin", "pinterest.com"),
@@ -23,6 +25,10 @@ enum class PlatformType(
 
     companion object {
         private val URL_PATTERN = java.util.regex.Pattern.compile("""https?://[^\s<>"']+""", java.util.regex.Pattern.CASE_INSENSITIVE)
+        private val BARE_SUNO_PATTERN = java.util.regex.Pattern.compile(
+            """(?:www\.|app\.)?(?:suno\.com|suno\.ai)/(?:s|song)/[A-Za-z0-9_-]+(?:\?[^\s"<>]*)?""",
+            java.util.regex.Pattern.CASE_INSENSITIVE
+        )
 
         fun extractUrlFromText(text: String?): String? {
             if (text.isNullOrBlank()) return null
@@ -31,6 +37,12 @@ enum class PlatformType(
                 val found = matcher.group(0)?.trim() ?: ""
                 return found.trimEnd('.', ',', ';', '!', '?', ')', ']', '}', '"', '\'')
                     .takeIf { it.length > 10 }
+            }
+            val bareSunoMatcher = BARE_SUNO_PATTERN.matcher(text)
+            if (bareSunoMatcher.find()) {
+                val found = bareSunoMatcher.group(0)?.trim() ?: ""
+                val cleaned = found.trimEnd('.', ',', ';', '!', '?', ')', ']', '}', '"', '\'')
+                if (cleaned.length > 10) return "https://$cleaned"
             }
             val trimmed = text.trim()
             return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
@@ -48,6 +60,7 @@ enum class PlatformType(
                 lower.contains("instagram.com") || lower.contains("instagr.am") -> INSTAGRAM
                 lower.contains("tiktok.com") || lower.contains("vm.tiktok.com") || lower.contains("vt.tiktok.com") -> TIKTOK
                 lower.contains("facebook.com") || lower.contains("fb.watch") || lower.contains("fb.com") || lower.contains("fb.gg") -> FACEBOOK
+                lower.contains("suno.com") || lower.contains("suno.ai") -> SUNO
                 lower.contains("twitter.com") || lower.contains("x.com") -> TWITTER
                 lower.contains("reddit.com") || lower.contains("redd.it") -> REDDIT
                 lower.contains("pinterest.com") || lower.contains("pin.it") -> PINTEREST
@@ -67,6 +80,8 @@ enum class PlatformType(
                     lower.contains("facebook.com") ||
                     lower.contains("fb.watch") ||
                     lower.contains("fb.com") ||
+                    lower.contains("suno.com") ||
+                    lower.contains("suno.ai") ||
                     lower.contains("twitter.com") ||
                     lower.contains("x.com") ||
                     lower.contains("reddit.com") ||
@@ -78,6 +93,7 @@ enum class PlatformType(
             return isKnownPlatform || (isGeneralMedia && (
                 lower.endsWith(".mp4") ||
                 lower.endsWith(".webm") ||
+                lower.endsWith(".mp3") ||
                 lower.endsWith(".m4a") ||
                 lower.endsWith(".mov") ||
                 lower.contains("video")

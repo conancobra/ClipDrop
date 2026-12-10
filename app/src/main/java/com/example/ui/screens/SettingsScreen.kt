@@ -160,7 +160,7 @@ fun SettingsScreen(
                 SettingsRow(
                     icon = Icons.Default.SdStorage,
                     title = "Speicherbelegung",
-                    subtitle = "${downloads.size} Videos ($totalMb MB)",
+                    subtitle = "${downloads.size} Dateien ($totalMb MB)",
                     onClick = {}
                 )
 
@@ -197,7 +197,7 @@ fun SettingsScreen(
                 InstructionStep(
                     step = "1",
                     title = "Link kopieren",
-                    desc = "Öffne Instagram, TikTok, YouTube oder Facebook und kopiere den Link zum Video oder Reel."
+                    desc = "Öffne Instagram, TikTok, YouTube, Facebook oder Suno AI und kopiere den Link zum Video oder Track."
                 )
                 InstructionStep(
                     step = "2",

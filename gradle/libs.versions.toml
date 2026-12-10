@@ -42,6 +42,7 @@ credentials = "1.5.0"
 googleid = "1.1.1"
 newpipeExtractor = "v0.26.0"
 desugarJdkLibs = "2.1.5"
+jump3r = "1.0.5"
 
 
 [libraries]
@@ -98,6 +99,7 @@ androidx-credentials-play-services = { group = "androidx.credentials", name = "c
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
 newpipe-extractor = { group = "com.github.TeamNewPipe", name = "NewPipeExtractor", version.ref = "newpipeExtractor" }
 desugar-jdk-libs = { group = "com.android.tools", name = "desugar_jdk_libs_nio", version.ref = "desugarJdkLibs" }
+jump3r = { group = "de.sciss", name = "jump3r", version.ref = "jump3r" }
 
 
 [plugins]

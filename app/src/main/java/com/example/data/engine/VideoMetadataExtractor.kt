@@ -32,6 +32,7 @@ class VideoMetadataExtractor(
             PlatformType.TIKTOK -> extractTikTok(url)
             PlatformType.INSTAGRAM -> extractInstagram(url)
             PlatformType.FACEBOOK -> extractFacebook(url)
+            PlatformType.SUNO,
             PlatformType.TWITTER,
             PlatformType.REDDIT,
             PlatformType.PINTEREST,

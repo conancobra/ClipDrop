@@ -56,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.engine.SunoWebViewHost
 import com.example.ui.components.QualitySelectionDialog
 import com.example.ui.components.VideoPreviewDialog
 import com.example.ui.screens.HomeScreen
@@ -124,6 +125,7 @@ fun MainAppContent(viewModel: MainViewModel) {
     val selectedVideoForPreview by viewModel.selectedVideoForPreview.collectAsStateWithLifecycle()
     val showQualityDialog by viewModel.showQualityDialog.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val sunoWebViewTask by viewModel.sunoWebViewTask.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -294,4 +296,10 @@ fun MainAppContent(viewModel: MainViewModel) {
             onDismiss = { viewModel.setPreviewVideo(null) }
         )
     }
+
+    // Embedded Suno AI WebView Resolver / Challenge Overlay
+    SunoWebViewHost(
+        task = sunoWebViewTask,
+        onCancelTask = { viewModel.cancelSunoWebViewTask() }
+    )
 }

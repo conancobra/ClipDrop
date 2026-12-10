@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.provider.DocumentsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VideoLibrary
@@ -30,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -40,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,12 +78,47 @@ fun MediathekScreen(
     modifier: Modifier = Modifier
 ) {
     var selectedFilter by remember { mutableStateOf<String?>("Alle") }
+    var lastPickedIsAudio by remember { mutableStateOf(false) }
+    val convertingMp3Ids by viewModel.convertingMp3Ids.collectAsStateWithLifecycle()
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = result.data?.data
+        if (uri != null) {
+            viewModel.openContentUri(uri, lastPickedIsAudio)
+        }
+    }
+
+    fun launchFolder(isAudio: Boolean) {
+        val openedDirectly = if (isAudio) {
+            viewModel.openAudioFolder()
+        } else {
+            viewModel.openVideoFolder()
+        }
+        if (!openedDirectly) {
+            lastPickedIsAudio = isAudio
+            val pickerIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = if (isAudio) "audio/*" else "video/*"
+                putExtra(DocumentsContract.EXTRA_INITIAL_URI, viewModel.getFolderDocumentsUri(isAudio))
+            }
+            try {
+                folderPickerLauncher.launch(pickerIntent)
+            } catch (_: Exception) {}
+        }
+    }
 
     val filteredList = remember(downloads, selectedFilter) {
-        if (selectedFilter == null || selectedFilter == "Alle") {
-            downloads
-        } else {
-            downloads.filter { it.platform.equals(selectedFilter, ignoreCase = true) }
+        when (selectedFilter) {
+            null, "Alle" -> downloads
+            "MP3" -> downloads.filter {
+                it.quality.equals("MP3", ignoreCase = true) ||
+                    it.localFilePath.orEmpty().endsWith(".mp3", ignoreCase = true) ||
+                    it.localFilePath.orEmpty().endsWith(".m4a", ignoreCase = true)
+            }
+            "Suno AI" -> downloads.filter { it.platform.equals(PlatformType.SUNO.name, ignoreCase = true) }
+            else -> downloads.filter { it.platform.equals(selectedFilter, ignoreCase = true) }
         }
     }
 
@@ -89,7 +132,7 @@ fun MediathekScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(vertical = 12.dp)
         ) {
-            val filters = listOf("Alle", "YouTube", "Instagram", "TikTok", "Facebook")
+            val filters = listOf("Alle", "MP3", "Suno AI", "YouTube", "Instagram", "TikTok", "Facebook")
             items(filters) { filter ->
                 val isSelected = selectedFilter == filter
                 FilterChip(
@@ -151,7 +194,7 @@ fun MediathekScreen(
                     Spacer(modifier = Modifier.height(6.dp))
 
                     Text(
-                        text = "Kopiere einen Link aus YouTube, Instagram, TikTok oder Facebook und tippe auf den großen 3D-Kreis.",
+                        text = "Kopiere einen Link aus YouTube, Instagram, TikTok, Facebook oder Suno AI und tippe auf den großen 3D-Kreis.",
                         color = Color(0xFF94A3B8),
                         fontSize = 13.sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -190,56 +233,84 @@ fun MediathekScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier.padding(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
+                            Button(
+                                onClick = { launchFolder(isAudio = true) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                 modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(NeonCyan.copy(alpha = 0.15f)),
-                                contentAlignment = Alignment.Center
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_audio_folder_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MusicNote,
+                                    contentDescription = null,
+                                    tint = Color(0xFF0C0F17),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Audio Ordner",
+                                    color = Color(0xFF0C0F17),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+
+                            Button(
+                                onClick = { launchFolder(isAudio = false) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_video_folder_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Folder,
                                     contentDescription = null,
-                                    tint = NeonCyan,
-                                    modifier = Modifier.size(22.dp)
+                                    tint = Color(0xFF0C0F17),
+                                    modifier = Modifier.size(18.dp)
                                 )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Lokaler Speicherort auf deinem Gerät",
-                                    color = Color.White,
+                                    text = "Video Ordner",
+                                    color = Color(0xFF0C0F17),
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
+                                    maxLines = 1
                                 )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "📁 Filme > ClipDrop (auch direkt in deiner Galerie)",
-                                    color = NeonCyan,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Button(
-                                onClick = { viewModel.openGallery() },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text("Galerie", color = Color(0xFF0C0F17), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
 
                 items(filteredList, key = { it.id }) { item ->
+                    val isAudio = item.quality.equals("MP3", ignoreCase = true) ||
+                        item.localFilePath.orEmpty().endsWith(".mp3", ignoreCase = true) ||
+                        item.localFilePath.orEmpty().endsWith(".m4a", ignoreCase = true)
+                    val hasMp3Variant = !isAudio && downloads.any { other ->
+                        other.url == item.url && (
+                            other.quality.equals("MP3", ignoreCase = true) ||
+                                other.localFilePath.orEmpty().endsWith(".mp3", ignoreCase = true)
+                            )
+                    }
                     DownloadCard(
                         item = item,
+                        isAudio = isAudio,
+                        hasMp3Variant = hasMp3Variant,
+                        isConvertingMp3 = convertingMp3Ids.contains(item.id),
                         onOpen = { viewModel.openVideoItem(item) },
+                        onConvertMp3 = { viewModel.convertToMp3(item) },
                         onShare = { viewModel.shareVideoItem(item) },
                         onDelete = { viewModel.deleteVideoItem(item) },
                         onItemClick = { viewModel.setPreviewVideo(item) }
@@ -253,7 +324,11 @@ fun MediathekScreen(
 @Composable
 fun DownloadCard(
     item: DownloadItem,
+    isAudio: Boolean,
+    hasMp3Variant: Boolean,
+    isConvertingMp3: Boolean,
     onOpen: () -> Unit,
+    onConvertMp3: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
     onItemClick: () -> Unit
@@ -310,18 +385,18 @@ fun DownloadCard(
                         .background(platform.primaryColor)
                 )
 
-                // Play Icon Overlay
+                // Play / Audio Icon Overlay
                 Box(
                     modifier = Modifier
                         .size(28.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.5f)),
+                        .background(Color.Black.copy(alpha = 0.55f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PlayArrow,
+                        imageVector = if (isAudio) Icons.Default.MusicNote else Icons.Default.PlayArrow,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = if (isAudio) NeonCyan else Color.White,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -360,7 +435,7 @@ fun DownloadCard(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
-                    text = "📁 Filme/ClipDrop • $sizeText",
+                    text = if (isAudio) "🎵 Musik/ClipDrop • $sizeText" else "📁 Filme/ClipDrop • $sizeText",
                     color = NeonCyan.copy(alpha = 0.9f),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
@@ -372,18 +447,64 @@ fun DownloadCard(
                 )
             }
 
-            // Quick Actions
+            // Quick Actions: MP3 icon directly ABOVE Share icon, plus Delete button
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onShare) {
-                    Icon(
-                        imageVector = Icons.Default.Share,
-                        contentDescription = "Teilen",
-                        tint = Color(0xFF94A3B8),
-                        modifier = Modifier.size(18.dp)
-                    )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (!isAudio) {
+                        IconButton(
+                            onClick = onConvertMp3,
+                            enabled = !isConvertingMp3,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .testTag("convert_mp3_${item.id}")
+                        ) {
+                            if (isConvertingMp3) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = NeonCyan,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        imageVector = Icons.Default.MusicNote,
+                                        contentDescription = "Als MP3 speichern",
+                                        tint = if (hasMp3Variant) Color(0xFF22C55E) else NeonCyan,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "MP3",
+                                        color = if (hasMp3Variant) Color(0xFF22C55E) else NeonCyan,
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = 9.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onShare,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .testTag("share_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "Teilen",
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
 
-                IconButton(onClick = onDelete) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("delete_${item.id}")
+                ) {
                     Icon(
                         imageVector = Icons.Default.Delete,
                         contentDescription = "Löschen",

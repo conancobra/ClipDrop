@@ -25,6 +25,7 @@ val TikTokCyan = Color(0xFF25F4EE)
 val InstagramPurple = Color(0xFFC13584)
 val InstagramOrange = Color(0xFFF56040)
 val FacebookBlue = Color(0xFF1877F2)
+val SunoAmber = Color(0xFFF59E0B)
 
 // Text & Content Colors
 val TextPrimaryDark = Color(0xFFF1F5F9)

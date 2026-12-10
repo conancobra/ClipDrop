@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileDownloadDone
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -55,6 +56,9 @@ fun VideoPreviewDialog(
     onDismiss: () -> Unit
 ) {
     val platform = PlatformType.valueOf(item.platform.ifBlank { "OTHER" })
+    val isAudio = item.quality.equals("MP3", ignoreCase = true) ||
+        item.localFilePath.orEmpty().endsWith(".mp3", ignoreCase = true) ||
+        item.localFilePath.orEmpty().endsWith(".m4a", ignoreCase = true)
     val sizeText = if (item.fileSizeBytes >= 1024 * 1024) {
         "${DecimalFormat("#0.0").format(item.fileSizeBytes / (1024.0 * 1024.0))} MB"
     } else {
@@ -134,9 +138,9 @@ fun VideoPreviewDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PlayArrow,
+                            imageVector = if (isAudio) Icons.Default.MusicNote else Icons.Default.PlayArrow,
                             contentDescription = "Abspielen",
-                            tint = Color.White,
+                            tint = if (isAudio) NeonCyan else Color.White,
                             modifier = Modifier.size(36.dp)
                         )
                     }
@@ -185,7 +189,7 @@ fun VideoPreviewDialog(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Speicherort: Filme / ClipDrop (in Galerie)",
+                        text = if (isAudio) "Speicherort: Musik / ClipDrop (MP3)" else "Speicherort: Filme / ClipDrop (in Galerie)",
                         color = Color(0xFFE2E8F0),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium

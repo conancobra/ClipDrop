@@ -40,6 +40,7 @@ import com.example.data.model.PlatformType
 import com.example.ui.theme.DarkSurfaceElevated
 import com.example.ui.theme.FacebookBlue
 import com.example.ui.theme.InstagramPurple
+import com.example.ui.theme.SunoAmber
 import com.example.ui.theme.TikTokPink
 import com.example.ui.theme.YouTubeRed
 
@@ -47,6 +48,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Share
 
 @Composable
@@ -69,6 +71,7 @@ fun PlatformChipsRow(
             PlatformItem(PlatformType.YOUTUBE, "YouTube", YouTubeRed, Icons.Default.PlayArrow),
             PlatformItem(PlatformType.INSTAGRAM, "Instagram", InstagramPurple, Icons.Default.CameraAlt),
             PlatformItem(PlatformType.TIKTOK, "TikTok", TikTokPink, Icons.Default.MusicNote),
+            PlatformItem(PlatformType.SUNO, "Suno AI", SunoAmber, Icons.Default.GraphicEq),
             PlatformItem(PlatformType.FACEBOOK, "Facebook", FacebookBlue, Icons.Default.ThumbUp),
             PlatformItem(PlatformType.TWITTER, "X / Twitter", Color(0xFF1DA1F2), Icons.Default.Share),
             PlatformItem(PlatformType.REDDIT, "Reddit", Color(0xFFFF4500), Icons.Default.Forum),

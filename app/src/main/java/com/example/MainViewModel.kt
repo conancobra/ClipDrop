@@ -3,8 +3,10 @@ package com.example
 import android.app.Application
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.engine.WebViewTask
 import com.example.data.local.AppDatabase
 import com.example.data.model.DownloadItem
 import com.example.data.model.DownloadStatus
@@ -31,6 +33,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val activeDownload: StateFlow<ActiveDownloadState> = repository.activeDownload
+    val convertingMp3Ids: StateFlow<Set<Long>> = repository.convertingMp3Ids
+    val sunoWebViewTask: StateFlow<WebViewTask?> = repository.sunoWebViewBridge.activeTask
 
     private val _urlInput = MutableStateFlow("")
     val urlInput: StateFlow<String> = _urlInput.asStateFlow()
@@ -209,7 +213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (targetUrl.isBlank()) {
-            _snackbarMessage.value = "Zwischenablage ist leer. Kopiere einen Video-Link (YouTube, Instagram, TikTok, Facebook, X, Reddit) und tippe erneut!"
+            _snackbarMessage.value = "Zwischenablage ist leer. Kopiere einen Video- oder Suno-Link (YouTube, Instagram, TikTok, Facebook, Suno AI) und tippe erneut!"
             return
         }
 
@@ -241,6 +245,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarMessage.value = "Download abgebrochen"
     }
 
+    fun cancelSunoWebViewTask() {
+        repository.sunoWebViewBridge.cancelActiveTask()
+    }
+
     fun openCompletedVideo() {
         val active = activeDownload.value
         val localPath = active.localFilePath
@@ -259,6 +267,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.openGallery()
     }
 
+    fun openAudioFolder(): Boolean = repository.openMediaFolder(isAudio = true)
+
+    fun openVideoFolder(): Boolean = repository.openMediaFolder(isAudio = false)
+
+    fun getFolderDocumentsUri(isAudio: Boolean): Uri = repository.getFolderDocumentsUri(isAudio)
+
+    fun openContentUri(uri: Uri, isAudio: Boolean) {
+        repository.openContentUri(uri, isAudio)
+    }
+
     fun openDownloadsFolder() {
         repository.openDownloadsFolder()
     }
@@ -275,6 +293,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.deleteDownload(item)
             _snackbarMessage.value = "Video gelöscht"
+        }
+    }
+
+    fun convertToMp3(item: DownloadItem) {
+        viewModelScope.launch {
+            _snackbarMessage.value = "Erstelle MP3-Variante..."
+            val result = repository.convertExistingDownloadToMp3(item)
+            result.onSuccess {
+                _snackbarMessage.value = "MP3 erstellt & in Musik/ClipDrop gespeichert!"
+            }.onFailure { err ->
+                _snackbarMessage.value = "MP3-Fehler: ${err.localizedMessage ?: "Unbekannt"}"
+            }
         }
     }
 

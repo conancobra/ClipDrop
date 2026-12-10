@@ -125,4 +125,91 @@ class ExampleRobolectricTest {
 
         db.close()
     }
+
+    @Test
+    fun `youtube googlevideo url gets matching client user agent`() {
+        val iosUrl = "https://rr3---sn-4g5e6nsz.googlevideo.com/videoplayback?itag=18&c=IOS"
+        val vrUrl = "https://rr3---sn-4g5e6nsz.googlevideo.com/videoplayback?itag=137&c=ANDROID_VR"
+        val androidUrl = "https://rr3---sn-4g5e6nsz.googlevideo.com/videoplayback?itag=18&c=ANDROID"
+
+        assertTrue(com.example.data.engine.YouTubeExtractorEngine.resolveUserAgentForUrl(iosUrl).contains("ios.youtube"))
+        assertTrue(com.example.data.engine.YouTubeExtractorEngine.resolveUserAgentForUrl(vrUrl).contains("youtube.vr"))
+        assertTrue(com.example.data.engine.YouTubeExtractorEngine.resolveUserAgentForUrl(androidUrl).contains("android.youtube"))
+    }
+
+    @Test
+    fun `jump3r encodes valid pcm wav into real mp3 without javax sound`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val wavFile = File(context.cacheDir, "test_tone.wav")
+        val mp3File = File(context.cacheDir, "test_tone.mp3")
+
+        // Generate 0.5s of 44.1kHz mono 16-bit PCM silence/sine
+        val sampleRate = 44100
+        val numSamples = sampleRate / 2
+        val pcmBytes = numSamples * 2
+        val buf = java.nio.ByteBuffer.allocate(44 + pcmBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray())
+        buf.putInt(36 + pcmBytes)
+        buf.put("WAVE".toByteArray())
+        buf.put("fmt ".toByteArray())
+        buf.putInt(16)
+        buf.putShort(1)
+        buf.putShort(1)
+        buf.putInt(sampleRate)
+        buf.putInt(sampleRate * 2)
+        buf.putShort(2)
+        buf.putShort(16)
+        buf.put("data".toByteArray())
+        buf.putInt(pcmBytes)
+        for (i in 0 until numSamples) {
+            val sample = (kotlin.math.sin(2.0 * Math.PI * 440.0 * i / sampleRate) * 8000).toInt().toShort()
+            buf.putShort(sample)
+        }
+        wavFile.writeBytes(buf.array())
+
+        val exitCode = de.sciss.jump3r.Main().run(
+            arrayOf("--silent", "-b", "128", wavFile.absolutePath, mp3File.absolutePath)
+        )
+        assertEquals(0, exitCode)
+        assertTrue(mp3File.exists() && mp3File.length() > 1000L)
+
+        wavFile.delete()
+        mp3File.delete()
+    }
+
+    @Test
+    fun `suno ai urls are detected and validated including bare and share text`() {
+        val shareText = "Hör dir diesen KI-Song an: https://suno.com/s/AbCd1234EfGh! Mega!"
+        val extracted = PlatformType.extractUrlFromText(shareText)
+        assertEquals("https://suno.com/s/AbCd1234EfGh", extracted)
+        assertEquals(PlatformType.SUNO, PlatformType.fromUrl(extracted))
+        assertTrue(PlatformType.isValidVideoUrl(extracted))
+
+        val bareText = "suno.com/song/12345678-1234-1234-1234-1234567890ab"
+        val extractedBare = PlatformType.extractUrlFromText(bareText)
+        assertEquals("https://suno.com/song/12345678-1234-1234-1234-1234567890ab", extractedBare)
+        assertEquals(PlatformType.SUNO, PlatformType.fromUrl(extractedBare))
+        assertTrue(PlatformType.isValidVideoUrl(extractedBare))
+    }
+
+    @Test
+    fun `suno extractor validates audio signatures and rejects encrypted or html payloads`() {
+        val extractor = com.example.data.engine.SunoExtractorService()
+
+        // Valid MP3 ID3 header
+        val mp3Header = ByteArray(64)
+        "ID3".toByteArray().copyInto(mp3Header)
+        assertTrue(extractor.hasValidAudioContainerSignature(mp3Header, mp3Header.size, "audio/mpeg", "https://cdn1.suno.ai/test.mp3"))
+        assertEquals("mp3" to "audio/mpeg", extractor.detectAudioContainer(mp3Header, null, "https://cdn1.suno.ai/test.mp3"))
+
+        // Valid MP4/M4A ftyp header
+        val m4aHeader = ByteArray(64)
+        "ftypisom".toByteArray().copyInto(m4aHeader, destinationOffset = 4)
+        assertTrue(extractor.hasValidAudioContainerSignature(m4aHeader, m4aHeader.size, "audio/mp4", "https://d123.cloudfront.net/audio.m4a"))
+        assertEquals("m4a" to "audio/mp4", extractor.detectAudioContainer(m4aHeader, null, "https://d123.cloudfront.net/audio.m4a"))
+
+        // Encrypted/garbage m4a bytes without ftyp box should be rejected
+        val encryptedM4a = ByteArray(64) { 0x55 }
+        assertFalse(extractor.hasValidAudioContainerSignature(encryptedM4a, encryptedM4a.size, "audio/mp4", "https://d123.cloudfront.net/audio.m4a"))
+    }
 }

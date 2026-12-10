@@ -126,6 +126,7 @@ dependencies {
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   implementation(libs.newpipe.extractor)
+  implementation(libs.jump3r)
   coreLibraryDesugaring(libs.desugar.jdk.libs)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)

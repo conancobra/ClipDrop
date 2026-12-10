@@ -7,13 +7,17 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.example.data.engine.AudioMp3Converter
 import com.example.data.engine.CobaltDownloaderEngine
 import com.example.data.engine.ExtractionResult
+import com.example.data.engine.SunoExtractorService
 import com.example.data.engine.VideoAudioMuxer
 import com.example.data.engine.VideoMetadataExtractor
+import com.example.data.engine.WebViewSunoBridge
 import com.example.data.engine.YouTubeExtractionResult
 import com.example.data.engine.YouTubeExtractorEngine
 import com.example.data.local.DownloadDao
@@ -57,12 +61,17 @@ class DownloadRepository(
     private val extractor: VideoMetadataExtractor = VideoMetadataExtractor(),
     val cobaltEngine: CobaltDownloaderEngine = CobaltDownloaderEngine(context),
     private val youTubeExtractor: YouTubeExtractorEngine = YouTubeExtractorEngine(),
+    val sunoWebViewBridge: WebViewSunoBridge = WebViewSunoBridge(),
+    private val sunoExtractor: SunoExtractorService = SunoExtractorService(webViewBridge = sunoWebViewBridge),
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
 ) {
     val allDownloads: Flow<List<DownloadItem>> = dao.getAllDownloads()
 
     private val _activeDownload = MutableStateFlow(ActiveDownloadState())
     val activeDownload = _activeDownload.asStateFlow()
+
+    private val _convertingMp3Ids = MutableStateFlow<Set<Long>>(emptySet())
+    val convertingMp3Ids = _convertingMp3Ids.asStateFlow()
 
     private var activeJob: Job? = null
     private val httpClient = OkHttpClient.Builder()
@@ -75,7 +84,6 @@ class DownloadRepository(
 
     init {
         scope.launch {
-            // Remove any failed/broken/incomplete database entries from previous sessions
             try {
                 dao.cleanupIncompleteDownloads()
             } catch (e: Exception) {
@@ -98,7 +106,7 @@ class DownloadRepository(
             _activeDownload.value = ActiveDownloadState(
                 isRunning = true,
                 url = cleanUrl,
-                title = "Analysiere Video-Link...",
+                title = if (platform == PlatformType.SUNO) "Analysiere Suno-Link..." else "Analysiere Video-Link...",
                 platform = platform,
                 progress = 0.05f,
                 speed = "Initialisiere",
@@ -111,8 +119,9 @@ class DownloadRepository(
                     ?: File(context.filesDir, "movies")
                 if (!moviesDir.exists()) moviesDir.mkdirs()
 
-                val isAudioRequested = quality.equals("MP3", ignoreCase = true)
-                var finalTitle = "Video von ${platform.displayName}"
+                val isAudioRequested = quality.equals("MP3", ignoreCase = true) || platform == PlatformType.SUNO
+                var effectiveQuality = if (platform == PlatformType.SUNO) "MP3" else quality
+                var finalTitle = if (platform == PlatformType.SUNO) "Suno Track" else "Video von ${platform.displayName}"
                 var finalAuthor = platform.displayName
                 var finalThumb = ""
                 var finalDurationSec = 0
@@ -125,157 +134,221 @@ class DownloadRepository(
                         statusText = "Analysiere YouTube-Streams..."
                     )
 
-                    when (val ytResult = youTubeExtractor.extractYouTube(cleanUrl, quality)) {
-                        is YouTubeExtractionResult.AdaptivePair -> {
-                            finalTitle = ytResult.title
-                            finalAuthor = ytResult.author
-                            finalThumb = ytResult.thumbnailUrl
-                            finalDurationSec = ytResult.durationSec
-                            finalExtension = "mp4"
-                            isAudioOutput = false
+                    val ytResult = youTubeExtractor.extractYouTube(cleanUrl, quality)
+                    var downloaded = false
+                    var lastYtError = "YouTube-Download fehlgeschlagen."
 
-                            val cleanPrefix = cleanFilePrefix(finalTitle)
-                            val ts = System.currentTimeMillis()
-                            val tempVideo = File(moviesDir, ".tmp_v_${cleanPrefix}_$ts.mp4").also { tempFiles.add(it) }
-                            val tempAudio = File(moviesDir, ".tmp_a_${cleanPrefix}_$ts.m4a").also { tempFiles.add(it) }
-                            val outFile = File(moviesDir, "${cleanPrefix}_$ts.mp4").also { targetFile = it }
-
-                            _activeDownload.value = _activeDownload.value.copy(
-                                title = finalTitle,
-                                status = DownloadStatus.DOWNLOADING,
-                                progress = 0.08f,
-                                statusText = "Lade YouTube-Video (HD)..."
-                            )
-
-                            downloadStreamToFile(
-                                streamUrl = ytResult.videoUrl,
-                                destFile = tempVideo,
-                                progressStart = 0.08f,
-                                progressEnd = 0.72f,
-                                stagePrefix = "Video"
-                            )
-
-                            _activeDownload.value = _activeDownload.value.copy(
-                                statusText = "Lade Audiospur..."
-                            )
-
-                            downloadStreamToFile(
-                                streamUrl = ytResult.audioUrl,
-                                destFile = tempAudio,
-                                progressStart = 0.72f,
-                                progressEnd = 0.92f,
-                                stagePrefix = "Audio"
-                            )
-
-                            _activeDownload.value = _activeDownload.value.copy(
-                                progress = 0.94f,
-                                speed = "Muxing",
-                                statusText = "Füge Video & Ton zusammen..."
-                            )
-
-                            val muxSuccess = try {
-                                VideoAudioMuxer.muxVideoAndAudio(
-                                    videoPath = tempVideo.absolutePath,
-                                    audioPath = tempAudio.absolutePath,
-                                    outputPath = outFile.absolutePath
-                                )
-                                VideoAudioMuxer.isValidMediaFile(outFile, requireVideoTrack = true)
-                            } catch (muxErr: Exception) {
-                                Log.w("DownloadRepo", "Adaptive mux failed: ${muxErr.message}")
-                                false
+                    if (ytResult !is YouTubeExtractionResult.Failure) {
+                        try {
+                            val resultFile = executeYouTubeResult(
+                                ytResult = ytResult,
+                                moviesDir = moviesDir,
+                                tempFiles = tempFiles,
+                                convertAudioToMp3 = isAudioRequested
+                            ) { title, author, thumb, dur, ext, isAudio ->
+                                finalTitle = title
+                                finalAuthor = author
+                                finalThumb = thumb
+                                finalDurationSec = dur
+                                finalExtension = ext
+                                isAudioOutput = isAudio
                             }
-
-                            if (!muxSuccess) {
-                                outFile.delete()
-                                val fallbackUrl = ytResult.fallbackMuxedUrl
-                                    ?: throw IOException("Video- und Audiospur konnten nicht kombiniert werden.")
-
-                                _activeDownload.value = _activeDownload.value.copy(
-                                    progress = 0.15f,
-                                    statusText = "Lade Standard-Stream..."
-                                )
-                                downloadStreamToFile(
-                                    streamUrl = fallbackUrl,
-                                    destFile = outFile,
-                                    progressStart = 0.15f,
-                                    progressEnd = 0.98f,
-                                    stagePrefix = "Video"
-                                )
-                            }
+                            targetFile = resultFile
+                            downloaded = true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            lastYtError = e.localizedMessage ?: lastYtError
+                            Log.w("DownloadRepo", "Primary YouTube download failed: $lastYtError")
+                            targetFile?.takeIf { it.exists() }?.delete()
+                            targetFile = null
                         }
-
-                        is YouTubeExtractionResult.SingleStream -> {
-                            finalTitle = ytResult.title
-                            finalAuthor = ytResult.author
-                            finalThumb = ytResult.thumbnailUrl
-                            finalDurationSec = ytResult.durationSec
-                            finalExtension = ytResult.fileExtension
-                            isAudioOutput = ytResult.isAudio
-
-                            val cleanPrefix = cleanFilePrefix(finalTitle)
-                            val outFile = File(moviesDir, "${cleanPrefix}_${System.currentTimeMillis()}.$finalExtension")
-                                .also { targetFile = it }
-
-                            _activeDownload.value = _activeDownload.value.copy(
-                                title = finalTitle,
-                                status = DownloadStatus.DOWNLOADING,
-                                progress = 0.08f,
-                                statusText = if (isAudioOutput) "Lade Audio herunter..." else "Lade YouTube-Video..."
-                            )
-
-                            downloadStreamToFile(
-                                streamUrl = ytResult.url,
-                                destFile = outFile,
-                                progressStart = 0.08f,
-                                progressEnd = 0.98f,
-                                stagePrefix = if (isAudioOutput) "Audio" else "Video"
-                            )
+                    } else {
+                        lastYtError = ytResult.errorMessage
+                        if (ytResult.isPermanent) {
+                            throw IOException(ytResult.errorMessage)
                         }
+                    }
 
-                        is YouTubeExtractionResult.Failure -> {
-                            if (ytResult.isPermanent) {
-                                throw IOException(ytResult.errorMessage)
-                            }
-
-                            // Fallback to Cobalt only if transient extractor failure
-                            Log.w("DownloadRepo", "YouTubeExtractor failed (${ytResult.errorMessage}), trying Cobalt fallback")
-                            val info = try { extractor.extractInfo(cleanUrl) } catch (_: Exception) { null }
-                            if (info != null) {
-                                finalTitle = info.title
-                                finalAuthor = info.author
-                                finalThumb = info.thumbnailUrl
-                            }
-
-                            val extraction = cobaltEngine.extractMedia(cleanUrl, quality)
-                            when (extraction) {
-                                is ExtractionResult.Success -> {
-                                    if (extraction.title.isNotBlank()) finalTitle = extraction.title
-                                    finalExtension = if (isAudioRequested || extraction.filename.endsWith(".mp3")) "mp3" else "mp4"
-                                    isAudioOutput = finalExtension == "mp3"
-                                    val cleanPrefix = cleanFilePrefix(finalTitle)
-                                    val outFile = File(moviesDir, "${cleanPrefix}_${System.currentTimeMillis()}.$finalExtension")
-                                        .also { targetFile = it }
-
-                                    _activeDownload.value = _activeDownload.value.copy(
-                                        title = finalTitle,
-                                        status = DownloadStatus.DOWNLOADING,
-                                        progress = 0.10f,
-                                        statusText = "Lade Video herunter..."
-                                    )
-                                    downloadStreamToFile(
-                                        streamUrl = extraction.directDownloadUrl,
-                                        destFile = outFile,
-                                        progressStart = 0.10f,
-                                        progressEnd = 0.98f,
-                                        stagePrefix = "Video"
-                                    )
+                    // Backup 1: Direct multi-client InnerTube extraction (ANDROID_VR / IOS / TVHTML5)
+                    if (!downloaded) {
+                        _activeDownload.value = _activeDownload.value.copy(
+                            status = DownloadStatus.ANALYZING,
+                            progress = 0.06f,
+                            statusText = "Versuche alternativen YouTube-Client..."
+                        )
+                        val innerResult = youTubeExtractor.extractViaInnerTube(cleanUrl, quality)
+                        if (innerResult !is YouTubeExtractionResult.Failure) {
+                            try {
+                                val resultFile = executeYouTubeResult(
+                                    ytResult = innerResult,
+                                    moviesDir = moviesDir,
+                                    tempFiles = tempFiles,
+                                    convertAudioToMp3 = isAudioRequested
+                                ) { title, author, thumb, dur, ext, isAudio ->
+                                    finalTitle = title
+                                    finalAuthor = author
+                                    finalThumb = thumb
+                                    finalDurationSec = dur
+                                    finalExtension = ext
+                                    isAudioOutput = isAudio
                                 }
-                                is ExtractionResult.Failure -> {
-                                    throw IOException(ytResult.errorMessage)
-                                }
+                                targetFile = resultFile
+                                downloaded = true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                lastYtError = e.localizedMessage ?: lastYtError
+                                Log.w("DownloadRepo", "InnerTube fallback download failed: $lastYtError")
+                                targetFile?.takeIf { it.exists() }?.delete()
+                                targetFile = null
                             }
                         }
                     }
+
+                    // Backup 2: Cobalt engine fallback
+                    if (!downloaded) {
+                        _activeDownload.value = _activeDownload.value.copy(
+                            status = DownloadStatus.ANALYZING,
+                            progress = 0.07f,
+                            statusText = "Versuche Ersatz-Server..."
+                        )
+                        val info = try { extractor.extractInfo(cleanUrl) } catch (_: Exception) { null }
+                        if (info != null) {
+                            finalTitle = info.title
+                            finalAuthor = info.author
+                            finalThumb = info.thumbnailUrl
+                        }
+
+                        when (val extraction = cobaltEngine.extractMedia(cleanUrl, quality)) {
+                            is ExtractionResult.Success -> {
+                                if (extraction.title.isNotBlank()) finalTitle = extraction.title
+                                finalExtension = if (isAudioRequested || extraction.filename.endsWith(".mp3")) "mp3" else "mp4"
+                                isAudioOutput = finalExtension == "mp3"
+                                val cleanPrefix = cleanFilePrefix(finalTitle)
+                                val outFile = File(moviesDir, "${cleanPrefix}_${System.currentTimeMillis()}.$finalExtension")
+                                    .also { targetFile = it }
+
+                                _activeDownload.value = _activeDownload.value.copy(
+                                    title = finalTitle,
+                                    status = DownloadStatus.DOWNLOADING,
+                                    progress = 0.10f,
+                                    statusText = "Lade Video herunter..."
+                                )
+                                downloadStreamToFile(
+                                    streamUrl = extraction.directDownloadUrl,
+                                    destFile = outFile,
+                                    progressStart = 0.10f,
+                                    progressEnd = 0.98f,
+                                    stagePrefix = if (isAudioOutput) "Audio" else "Video"
+                                )
+                                downloaded = true
+                            }
+                            is ExtractionResult.Failure -> {
+                                throw IOException(lastYtError)
+                            }
+                        }
+                    }
+
+                    if (!downloaded || targetFile == null) {
+                        throw IOException(lastYtError)
+                    }
+                } else if (platform == PlatformType.SUNO) {
+                    val resolved = sunoExtractor.resolveTrack(cleanUrl) { stage ->
+                        _activeDownload.value = _activeDownload.value.copy(
+                            status = DownloadStatus.ANALYZING,
+                            statusText = stage
+                        )
+                    }
+
+                    finalTitle = resolved.title
+                    finalAuthor = resolved.artist
+                    finalThumb = resolved.coverImageUrl.orEmpty()
+                    finalDurationSec = resolved.durationSeconds ?: 0
+                    finalExtension = "mp3"
+                    isAudioOutput = true
+                    effectiveQuality = "MP3"
+
+                    val ts = System.currentTimeMillis()
+                    val cleanPrefix = cleanFilePrefix(finalTitle)
+                    val outMp3 = File(moviesDir, "${cleanPrefix}_$ts.mp3")
+
+                    val decryptedFile = resolved.decryptedFilePath?.let { File(it) }
+                        ?.takeIf { it.exists() && it.length() >= 24_000L }
+                        ?.also { tempFiles.add(it) }
+
+                    var sourceAudioFile: File? = null
+                    var sourceExtension = "mp3"
+
+                    if (decryptedFile != null && VideoAudioMuxer.isValidMediaFile(decryptedFile, requireVideoTrack = false)) {
+                        val header = ByteArray(64)
+                        val readLen = decryptedFile.inputStream().use { it.read(header) }.coerceAtLeast(0)
+                        val (ext, _) = sunoExtractor.detectAudioContainer(
+                            headerBytes = header.copyOf(readLen),
+                            contentType = resolved.decryptedMimeType,
+                            sourceUrl = resolved.mp3Url
+                        )
+                        sourceAudioFile = decryptedFile
+                        sourceExtension = ext
+                    }
+
+                    if (sourceAudioFile == null) {
+                        val rawAudioFile = File(moviesDir, ".tmp_suno_raw_${cleanPrefix}_$ts.bin")
+                            .also { tempFiles.add(it) }
+                        _activeDownload.value = _activeDownload.value.copy(
+                            title = finalTitle,
+                            status = DownloadStatus.DOWNLOADING,
+                            progress = 0.14f,
+                            speed = "Audio",
+                            statusText = "Lade Suno-Track herunter..."
+                        )
+                        val dlStart = System.currentTimeMillis()
+                        val dlResult = sunoExtractor.downloadAudioToFile(
+                            mp3Url = resolved.mp3Url,
+                            refererUrl = resolved.canonicalUrl,
+                            targetFile = rawAudioFile,
+                            onProgress = { downloadedBytes, totalBytes ->
+                                updateProgressUi(
+                                    downloadedBytes = downloadedBytes,
+                                    totalBytes = totalBytes,
+                                    startTime = dlStart,
+                                    progressStart = 0.14f,
+                                    progressEnd = 0.78f,
+                                    stagePrefix = "Suno Audio"
+                                )
+                            }
+                        )
+                        if (!VideoAudioMuxer.isValidMediaFile(rawAudioFile, requireVideoTrack = false)) {
+                            throw IOException("Die heruntergeladene Suno-Audiodatei ist beschädigt oder leer.")
+                        }
+                        sourceAudioFile = rawAudioFile
+                        sourceExtension = dlResult.extension
+                    }
+
+                    if (sourceExtension.equals("mp3", ignoreCase = true)) {
+                        _activeDownload.value = _activeDownload.value.copy(
+                            title = finalTitle,
+                            status = DownloadStatus.DOWNLOADING,
+                            progress = 0.92f,
+                            speed = "MP3",
+                            statusText = "Speichere MP3..."
+                        )
+                        sourceAudioFile.copyTo(outMp3, overwrite = true)
+                    } else {
+                        _activeDownload.value = _activeDownload.value.copy(
+                            title = finalTitle,
+                            status = DownloadStatus.DOWNLOADING,
+                            progress = 0.80f,
+                            speed = "MP3",
+                            statusText = "Konvertiere Suno-Track zu MP3..."
+                        )
+                        AudioMp3Converter.convertMediaToMp3(sourceAudioFile, outMp3) { p ->
+                            _activeDownload.value = _activeDownload.value.copy(
+                                progress = (0.80f + p * 0.18f).coerceIn(0.80f, 0.98f)
+                            )
+                        }
+                    }
+                    targetFile = outMp3
                 } else {
                     // Non-YouTube platforms (TikTok, Instagram, Facebook, X, Reddit, Pinterest, direct media)
                     val info = try { extractor.extractInfo(cleanUrl) } catch (_: Exception) { null }
@@ -348,7 +421,7 @@ class DownloadRepository(
                     )
                 }
 
-                // Step 3: Strictly verify that the downloaded file is a real, non-empty, playable media file!
+                // Strictly verify that the downloaded file is a real, non-empty, playable media file!
                 val completedFile = targetFile ?: throw IOException("Keine Ausgabedatei erstellt.")
                 if (!VideoAudioMuxer.isValidMediaFile(completedFile, requireVideoTrack = !isAudioOutput)) {
                     completedFile.delete()
@@ -356,11 +429,8 @@ class DownloadRepository(
                 }
 
                 val finalSizeBytes = completedFile.length()
-
-                // Step 4: Export to public MediaStore (Filme/ClipDrop or Musik/ClipDrop)
                 val publicMediaUri = exportToPublicGallery(completedFile, finalTitle, isAudioOutput)
 
-                // Step 5: ONLY NOW insert into Room Mediathek database — failed downloads are NEVER saved!
                 val completedItem = DownloadItem(
                     url = cleanUrl,
                     title = finalTitle,
@@ -371,7 +441,7 @@ class DownloadRepository(
                     publicMediaUri = publicMediaUri,
                     fileSizeBytes = finalSizeBytes,
                     durationSec = finalDurationSec,
-                    quality = quality,
+                    quality = effectiveQuality,
                     status = DownloadStatus.COMPLETED.name,
                     progress = 1.0f,
                     downloadSpeed = "Fertig",
@@ -421,12 +491,229 @@ class DownloadRepository(
                     resetActiveDownload()
                 }
             } finally {
+                if (platform == PlatformType.SUNO) {
+                    sunoWebViewBridge.cancelActiveTask()
+                }
                 for (tmp in tempFiles) {
                     try {
                         if (tmp.exists()) tmp.delete()
                     } catch (_: Exception) {}
                 }
             }
+        }
+    }
+
+    private fun executeYouTubeResult(
+        ytResult: YouTubeExtractionResult,
+        moviesDir: File,
+        tempFiles: MutableList<File>,
+        convertAudioToMp3: Boolean,
+        onMetadata: (title: String, author: String, thumb: String, dur: Int, ext: String, isAudio: Boolean) -> Unit
+    ): File {
+        return when (ytResult) {
+            is YouTubeExtractionResult.AdaptivePair -> {
+                onMetadata(ytResult.title, ytResult.author, ytResult.thumbnailUrl, ytResult.durationSec, "mp4", false)
+                val cleanPrefix = cleanFilePrefix(ytResult.title)
+                val ts = System.currentTimeMillis()
+                val tempVideo = File(moviesDir, ".tmp_v_${cleanPrefix}_$ts.mp4").also { tempFiles.add(it) }
+                val tempAudio = File(moviesDir, ".tmp_a_${cleanPrefix}_$ts.m4a").also { tempFiles.add(it) }
+                val outFile = File(moviesDir, "${cleanPrefix}_$ts.mp4")
+
+                val adaptiveSucceeded = try {
+                    _activeDownload.value = _activeDownload.value.copy(
+                        title = ytResult.title,
+                        status = DownloadStatus.DOWNLOADING,
+                        progress = 0.08f,
+                        statusText = "Lade YouTube-Video (HD)..."
+                    )
+                    downloadStreamToFile(
+                        streamUrl = ytResult.videoUrl,
+                        destFile = tempVideo,
+                        progressStart = 0.08f,
+                        progressEnd = 0.72f,
+                        stagePrefix = "Video"
+                    )
+
+                    _activeDownload.value = _activeDownload.value.copy(
+                        statusText = "Lade Audiospur..."
+                    )
+                    downloadStreamToFile(
+                        streamUrl = ytResult.audioUrl,
+                        destFile = tempAudio,
+                        progressStart = 0.72f,
+                        progressEnd = 0.92f,
+                        stagePrefix = "Audio"
+                    )
+
+                    _activeDownload.value = _activeDownload.value.copy(
+                        progress = 0.94f,
+                        speed = "Muxing",
+                        statusText = "Füge Video & Ton zusammen..."
+                    )
+                    VideoAudioMuxer.muxVideoAndAudio(
+                        videoPath = tempVideo.absolutePath,
+                        audioPath = tempAudio.absolutePath,
+                        outputPath = outFile.absolutePath
+                    )
+                    VideoAudioMuxer.isValidMediaFile(outFile, requireVideoTrack = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("DownloadRepo", "Adaptive stream failed (${e.message}), checking progressive fallback")
+                    false
+                }
+
+                if (!adaptiveSucceeded) {
+                    outFile.takeIf { it.exists() }?.delete()
+                    val fallbackUrl = ytResult.fallbackMuxedUrl
+                        ?: throw IOException("YouTube HD-Stream konnte nicht geladen werden (HTTP 403/Limit).")
+
+                    _activeDownload.value = _activeDownload.value.copy(
+                        title = ytResult.title,
+                        status = DownloadStatus.DOWNLOADING,
+                        progress = 0.12f,
+                        statusText = "Lade Standard-Stream..."
+                    )
+                    downloadStreamToFile(
+                        streamUrl = fallbackUrl,
+                        destFile = outFile,
+                        progressStart = 0.12f,
+                        progressEnd = 0.98f,
+                        stagePrefix = "Video"
+                    )
+                }
+                outFile
+            }
+
+            is YouTubeExtractionResult.SingleStream -> {
+                val ts = System.currentTimeMillis()
+                val cleanPrefix = cleanFilePrefix(ytResult.title)
+                if (ytResult.isAudio && convertAudioToMp3 && ytResult.fileExtension != "mp3") {
+                    val tempAudio = File(moviesDir, ".tmp_aud_${cleanPrefix}_$ts.${ytResult.fileExtension}")
+                        .also { tempFiles.add(it) }
+                    val outMp3 = File(moviesDir, "${cleanPrefix}_$ts.mp3")
+
+                    onMetadata(ytResult.title, ytResult.author, ytResult.thumbnailUrl, ytResult.durationSec, "mp3", true)
+
+                    _activeDownload.value = _activeDownload.value.copy(
+                        title = ytResult.title,
+                        status = DownloadStatus.DOWNLOADING,
+                        progress = 0.08f,
+                        statusText = "Lade Audiospur..."
+                    )
+                    downloadStreamToFile(
+                        streamUrl = ytResult.url,
+                        destFile = tempAudio,
+                        progressStart = 0.08f,
+                        progressEnd = 0.78f,
+                        stagePrefix = "Audio"
+                    )
+
+                    _activeDownload.value = _activeDownload.value.copy(
+                        progress = 0.80f,
+                        speed = "MP3",
+                        statusText = "Konvertiere zu MP3..."
+                    )
+                    AudioMp3Converter.convertMediaToMp3(tempAudio, outMp3) { p ->
+                        _activeDownload.value = _activeDownload.value.copy(
+                            progress = (0.80f + p * 0.18f).coerceIn(0.80f, 0.98f)
+                        )
+                    }
+                    outMp3
+                } else {
+                    val outFile = File(moviesDir, "${cleanPrefix}_$ts.${ytResult.fileExtension}")
+                    onMetadata(
+                        ytResult.title,
+                        ytResult.author,
+                        ytResult.thumbnailUrl,
+                        ytResult.durationSec,
+                        ytResult.fileExtension,
+                        ytResult.isAudio
+                    )
+
+                    _activeDownload.value = _activeDownload.value.copy(
+                        title = ytResult.title,
+                        status = DownloadStatus.DOWNLOADING,
+                        progress = 0.08f,
+                        statusText = if (ytResult.isAudio) "Lade Audio herunter..." else "Lade YouTube-Video..."
+                    )
+                    downloadStreamToFile(
+                        streamUrl = ytResult.url,
+                        destFile = outFile,
+                        progressStart = 0.08f,
+                        progressEnd = 0.98f,
+                        stagePrefix = if (ytResult.isAudio) "Audio" else "Video"
+                    )
+                    outFile
+                }
+            }
+
+            is YouTubeExtractionResult.Failure -> throw IOException(ytResult.errorMessage)
+        }
+    }
+
+    /**
+     * Converts an already-downloaded video item in Mediathek into a genuine MP3 file,
+     * exports it to Music/ClipDrop, and registers it in Mediathek alongside the video.
+     */
+    suspend fun convertExistingDownloadToMp3(item: DownloadItem): Result<DownloadItem> = withContext(Dispatchers.IO) {
+        if (isAudioItem(item)) {
+            return@withContext Result.failure(IllegalStateException("Diese Datei ist bereits eine Audiodatei."))
+        }
+
+        val sourcePath = item.localFilePath
+        if (sourcePath.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException("Lokale Videodatei nicht gefunden."))
+        }
+        val sourceFile = File(sourcePath)
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+            return@withContext Result.failure(IllegalStateException("Videodatei existiert nicht mehr auf dem Gerät."))
+        }
+
+        _convertingMp3Ids.value = _convertingMp3Ids.value + item.id
+        var mp3File: File? = null
+
+        try {
+            val moviesDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                ?: File(context.filesDir, "movies")
+            if (!moviesDir.exists()) moviesDir.mkdirs()
+
+            val cleanPrefix = cleanFilePrefix(item.title)
+            val targetMp3 = File(moviesDir, "${cleanPrefix}_mp3_${System.currentTimeMillis()}.mp3")
+                .also { mp3File = it }
+
+            AudioMp3Converter.convertMediaToMp3(sourceFile, targetMp3)
+
+            if (!VideoAudioMuxer.isValidMediaFile(targetMp3, requireVideoTrack = false)) {
+                targetMp3.delete()
+                return@withContext Result.failure(IOException("Konvertierte MP3-Datei ist ungültig."))
+            }
+
+            val publicMediaUri = exportToPublicGallery(targetMp3, item.title, isAudio = true)
+            val mp3Item = DownloadItem(
+                url = item.url,
+                title = "${item.title} (MP3)",
+                author = item.author,
+                platform = item.platform,
+                thumbnailUrl = item.thumbnailUrl,
+                localFilePath = targetMp3.absolutePath,
+                publicMediaUri = publicMediaUri,
+                fileSizeBytes = targetMp3.length(),
+                durationSec = item.durationSec,
+                quality = "MP3",
+                status = DownloadStatus.COMPLETED.name,
+                progress = 1.0f,
+                downloadSpeed = "Fertig",
+                timestamp = System.currentTimeMillis()
+            )
+            val insertedId = dao.insertDownload(mp3Item)
+            Result.success(mp3Item.copy(id = insertedId))
+        } catch (e: Exception) {
+            mp3File?.takeIf { it.exists() }?.delete()
+            Log.e("DownloadRepo", "MP3 conversion error: ${e.message}", e)
+            Result.failure(e)
+        } finally {
+            _convertingMp3Ids.value = _convertingMp3Ids.value - item.id
         }
     }
 
@@ -437,12 +724,59 @@ class DownloadRepository(
         progressEnd: Float,
         stagePrefix: String
     ) {
+        val matchedUserAgent = YouTubeExtractorEngine.resolveUserAgentForUrl(streamUrl)
+        val isGoogleVideo = streamUrl.contains("googlevideo.com")
+        var lastException: Exception? = null
+
+        // Attempt 1: direct stream; Attempt 2: chunked Range requests on googlevideo.com or retry
+        for (attempt in 1..2) {
+            try {
+                if (attempt == 2 && isGoogleVideo) {
+                    downloadGoogleVideoInChunks(
+                        streamUrl = streamUrl,
+                        userAgent = matchedUserAgent,
+                        destFile = destFile,
+                        progressStart = progressStart,
+                        progressEnd = progressEnd,
+                        stagePrefix = stagePrefix
+                    )
+                } else {
+                    downloadSingleGet(
+                        streamUrl = streamUrl,
+                        userAgent = matchedUserAgent,
+                        destFile = destFile,
+                        progressStart = progressStart,
+                        progressEnd = progressEnd,
+                        stagePrefix = stagePrefix
+                    )
+                }
+
+                if (destFile.exists() && destFile.length() > 0L) {
+                    return
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastException = e
+                Log.w("DownloadRepo", "Download attempt $attempt failed for $stagePrefix: ${e.message}")
+                destFile.takeIf { it.exists() }?.delete()
+            }
+        }
+
+        throw lastException ?: IOException("Download fehlgeschlagen.")
+    }
+
+    private fun downloadSingleGet(
+        streamUrl: String,
+        userAgent: String,
+        destFile: File,
+        progressStart: Float,
+        progressEnd: Float,
+        stagePrefix: String
+    ) {
         val downloadRequest = Request.Builder()
             .url(streamUrl)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
+            .header("User-Agent", userAgent)
             .header("Accept", "*/*")
             .build()
 
@@ -478,42 +812,106 @@ class DownloadRepository(
                         val now = System.currentTimeMillis()
                         if (now - lastUiUpdateMs >= 120L || (totalBytes > 0 && downloadedBytes >= totalBytes)) {
                             lastUiUpdateMs = now
-                            val rawRatio = if (totalBytes > 0) {
-                                (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
-                            } else {
-                                // Smooth asymptotic progress for chunked responses without Content-Length
-                                (1f - 1f / (1f + downloadedBytes / (4f * 1024f * 1024f))).coerceIn(0.05f, 0.95f)
-                            }
-
-                            val scaledProgress = (progressStart + (progressEnd - progressStart) * rawRatio)
-                                .coerceIn(progressStart, progressEnd)
-
-                            val elapsedSec = ((now - startTime) / 1000.0).coerceAtLeast(0.1)
-                            val mbps = (downloadedBytes / (1024.0 * 1024.0)) / elapsedSec
-                            val speedStr = "${DecimalFormat("#0.0").format(mbps)} MB/s"
-
-                            val downloadedMB = downloadedBytes / (1024.0 * 1024.0)
-                            val statusMsg = if (totalBytes > 0) {
-                                val totalMB = totalBytes / (1024.0 * 1024.0)
-                                "$stagePrefix: ${DecimalFormat("#0.0").format(downloadedMB)} MB / ${DecimalFormat("#0.0").format(totalMB)} MB"
-                            } else {
-                                "$stagePrefix: ${DecimalFormat("#0.0").format(downloadedMB)} MB geladen"
-                            }
-
-                            _activeDownload.value = _activeDownload.value.copy(
-                                progress = scaledProgress,
-                                speed = speedStr,
-                                statusText = statusMsg
-                            )
+                            updateProgressUi(downloadedBytes, totalBytes, startTime, progressStart, progressEnd, stagePrefix)
                         }
                     }
                 }
             }
         }
+    }
 
-        if (!destFile.exists() || destFile.length() <= 0L) {
-            throw IOException("Heruntergeladene Datei ist leer.")
+    private fun downloadGoogleVideoInChunks(
+        streamUrl: String,
+        userAgent: String,
+        destFile: File,
+        progressStart: Float,
+        progressEnd: Float,
+        stagePrefix: String
+    ) {
+        val chunkSize = 2L * 1024L * 1024L // 2 MB chunks to avoid YouTube connection resets/throttling
+        var offset = 0L
+        var totalSize = -1L
+        val startTime = System.currentTimeMillis()
+
+        FileOutputStream(destFile).use { output ->
+            while (totalSize < 0 || offset < totalSize) {
+                val endByte = if (totalSize > 0) minOf(offset + chunkSize - 1, totalSize - 1) else offset + chunkSize - 1
+                val chunkReq = Request.Builder()
+                    .url(streamUrl)
+                    .header("User-Agent", userAgent)
+                    .header("Accept", "*/*")
+                    .header("Range", "bytes=$offset-$endByte")
+                    .build()
+
+                var bytesThisChunk = 0L
+                httpClient.newCall(chunkReq).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IOException("Server antwortete mit Statuscode: ${resp.code}")
+                    }
+                    val contentRange = resp.header("Content-Range")
+                    if (contentRange != null && contentRange.contains("/")) {
+                        val parsedTotal = contentRange.substringAfter("/").toLongOrNull()
+                        if (parsedTotal != null && parsedTotal > 0) {
+                            totalSize = parsedTotal
+                        }
+                    } else if (totalSize < 0 && resp.code == 200) {
+                        totalSize = resp.body?.contentLength() ?: -1L
+                    }
+
+                    val body = resp.body ?: throw IOException("Leerer Chunk.")
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(32768)
+                        var n: Int
+                        while (input.read(buffer).also { n = it } != -1) {
+                            output.write(buffer, 0, n)
+                            bytesThisChunk += n
+                            offset += n
+                            updateProgressUi(offset, totalSize, startTime, progressStart, progressEnd, stagePrefix)
+                        }
+                    }
+                }
+
+                if (bytesThisChunk == 0L) break
+                if (totalSize < 0 && bytesThisChunk < chunkSize) break
+            }
         }
+    }
+
+    private fun updateProgressUi(
+        downloadedBytes: Long,
+        totalBytes: Long,
+        startTime: Long,
+        progressStart: Float,
+        progressEnd: Float,
+        stagePrefix: String
+    ) {
+        val now = System.currentTimeMillis()
+        val rawRatio = if (totalBytes > 0) {
+            (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+        } else {
+            (1f - 1f / (1f + downloadedBytes / (4f * 1024f * 1024f))).coerceIn(0.05f, 0.95f)
+        }
+
+        val scaledProgress = (progressStart + (progressEnd - progressStart) * rawRatio)
+            .coerceIn(progressStart, progressEnd)
+
+        val elapsedSec = ((now - startTime) / 1000.0).coerceAtLeast(0.1)
+        val mbps = (downloadedBytes / (1024.0 * 1024.0)) / elapsedSec
+        val speedStr = "${DecimalFormat("#0.0").format(mbps)} MB/s"
+
+        val downloadedMB = downloadedBytes / (1024.0 * 1024.0)
+        val statusMsg = if (totalBytes > 0) {
+            val totalMB = totalBytes / (1024.0 * 1024.0)
+            "$stagePrefix: ${DecimalFormat("#0.0").format(downloadedMB)} MB / ${DecimalFormat("#0.0").format(totalMB)} MB"
+        } else {
+            "$stagePrefix: ${DecimalFormat("#0.0").format(downloadedMB)} MB geladen"
+        }
+
+        _activeDownload.value = _activeDownload.value.copy(
+            progress = scaledProgress,
+            speed = speedStr,
+            statusText = statusMsg
+        )
     }
 
     fun resetActiveDownload() {
@@ -525,6 +923,7 @@ class DownloadRepository(
     }
 
     fun cancelActiveDownload() {
+        sunoWebViewBridge.cancelActiveTask()
         activeJob?.cancel()
         _activeDownload.value = ActiveDownloadState(isRunning = false, status = DownloadStatus.CANCELLED)
     }
@@ -553,7 +952,7 @@ class DownloadRepository(
         dao.clearAll()
     }
 
-    private fun isAudioItem(item: DownloadItem): Boolean {
+    fun isAudioItem(item: DownloadItem): Boolean {
         val path = item.localFilePath.orEmpty().lowercase()
         return item.quality.equals("MP3", ignoreCase = true) ||
             path.endsWith(".mp3") ||
@@ -593,6 +992,64 @@ class DownloadRepository(
         }
     }
 
+    fun getFolderDocumentsUri(isAudio: Boolean): Uri {
+        val relativePath = if (isAudio) {
+            "${Environment.DIRECTORY_MUSIC}/ClipDrop"
+        } else {
+            "${Environment.DIRECTORY_MOVIES}/ClipDrop"
+        }
+        return DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents",
+            "primary:$relativePath"
+        )
+    }
+
+    fun openMediaFolder(isAudio: Boolean): Boolean {
+        val folderUri = getFolderDocumentsUri(isAudio)
+
+        // Ensure directory exists on legacy/writable paths if possible
+        try {
+            val publicDir = File(
+                Environment.getExternalStoragePublicDirectory(
+                    if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                ),
+                "ClipDrop"
+            )
+            if (!publicDir.exists()) publicDir.mkdirs()
+        } catch (_: Exception) {}
+
+        val mimeCandidates = listOf(
+            DocumentsContract.Document.MIME_TYPE_DIR,
+            "resource/folder"
+        )
+
+        for (mime in mimeCandidates) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(folderUri, mime)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(intent)
+                return true
+            } catch (_: Exception) {
+                // Try next handler
+            }
+        }
+        return false
+    }
+
+    fun openContentUri(uri: Uri, isAudio: Boolean) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, if (isAudio) "audio/*" else "video/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {}
+    }
+
     fun openGallery() {
         try {
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -629,12 +1086,11 @@ class DownloadRepository(
     }
 
     fun exportToPublicGallery(file: File, title: String, isAudio: Boolean): String? {
-        val extension = file.extension.ifBlank { if (isAudio) "m4a" else "mp4" }
+        val extension = file.extension.ifBlank { if (isAudio) "mp3" else "mp4" }
         val mimeType = mimeTypeForFile(file)
         val cleanTitle = cleanFilePrefix(title)
         val fileName = "${cleanTitle}_${file.nameWithoutExtension.substringAfterLast("_", System.currentTimeMillis().toString())}.$extension"
 
-        // Android 10+ (API 29+) MediaStore API
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val collectionUri = if (isAudio) {
@@ -643,7 +1099,6 @@ class DownloadRepository(
                     MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 }
 
-                // Check if an identical file (prefix + size) is already registered in MediaStore to prevent duplicates
                 findExistingMediaStoreUris(collectionUri, cleanTitle, file.length(), isAudio).firstOrNull()?.let { existingUri ->
                     return existingUri.toString()
                 }
@@ -677,7 +1132,6 @@ class DownloadRepository(
             }
         }
 
-        // Fallback for Android 9 or direct filesystem:
         try {
             val publicDir = File(
                 Environment.getExternalStoragePublicDirectory(
@@ -849,7 +1303,6 @@ class DownloadRepository(
                         }
                     }
                 } else {
-                    // Remove corrupted or missing-file entry from Mediathek
                     dao.deleteDownload(item)
                 }
             }
