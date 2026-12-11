@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.MainViewModel
 import com.example.data.model.DownloadItem
 import com.example.ui.theme.DarkSurface
@@ -113,7 +114,7 @@ fun SettingsScreen(
                         fontSize = 16.sp
                     )
                     Text(
-                        text = "Version 1.2 • Schneller Video Saver",
+                        text = "Version ${BuildConfig.VERSION_NAME} • Video & Suno AI Saver",
                         color = Color(0xFF94A3B8),
                         fontSize = 12.sp
                     )
